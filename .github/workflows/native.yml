@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-15]
+        os: [windows-latest, ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     steps:
@@ -23,7 +23,7 @@ jobs:
       - name: Prepare the pinned CPU runtime and release test binary
         shell: pwsh
         run: |
-          $runtime = ./scripts/install-runtime.ps1 -Destination target/native
+          $runtime = ./scripts/install-runtime.ps1 -Destination target/native/runvil-runtime
           $cache = Join-Path $PWD "target/model-cache"
           "RUNVIL_TEST_RUNTIME=$runtime" >> $env:GITHUB_ENV
           "RUNVIL_TEST_CACHE=$cache" >> $env:GITHUB_ENV
@@ -35,6 +35,8 @@ jobs:
       - name: Check macOS library loading and ad hoc signatures
         if: runner.os == 'macOS'
         run: |
+          test "$(uname -m)" = arm64
+          lipo "$RUNVIL_TEST_RUNTIME" -verify_arch arm64
           otool -L "$RUNVIL_TEST_RUNTIME"
           codesign --force -s - "$RUNVIL_TEST_RUNTIME"
           codesign --verify --strict "$RUNVIL_TEST_RUNTIME"

@@ -4,19 +4,19 @@ The host supplies an absolute `runtime_path` and `embeddings_dir`. Each attachme
 
 ## Package the runtime
 
-Use PowerShell 7.2 or later in the release job before signing and archiving the host.
+Use PowerShell 7.2 or later in the release job before signing and archiving the host. Agent packages the library and both notices under `runvil-runtime/` next to its executable, keeping generic library names out of shared binary directories.
 
 ```powershell
-./scripts/install-runtime.ps1 -Destination ./dist
+./scripts/install-runtime.ps1 -Destination ./dist/runvil-runtime
 ```
 
 The script verifies the archive SHA-256 against the [official 1.31.1 release](https://github.com/microsoft/onnxruntime/releases/tag/v1.31.1) and stages the CPU library, its MIT license and third-party notices. For an offline build, use `-Archive` with an already downloaded release file. Keep the two notices with the executable. The packaged library must reside in a trusted application location, outside of writable prompt workspaces and the model cache.
 
-| Package target | File beside the application |
+| Package target | Path relative to the Agent executable directory |
 |---|---|
-| Windows x64 | `onnxruntime.dll` |
-| Linux glibc x64 | `libonnxruntime.so` |
-| macOS arm64 | `libonnxruntime.dylib` |
+| Windows x64 | `runvil-runtime/onnxruntime.dll` |
+| Linux glibc x64 | `runvil-runtime/libonnxruntime.so` |
+| macOS arm64 | `runvil-runtime/libonnxruntime.dylib` |
 
 Native CI tests a fresh model install, opens the installed pair in a separate process with downloads disabled, then checks the Linux package in Debian with networking disabled and a read-only cache. Windows needs a compatible Visual C++ runtime. macOS packaging needs library signing and validation under the application's actual release identity. CI uses an ad hoc signature and cannot establish release signing or notarization. Other platforms can still use lexical retrieval.
 
@@ -39,7 +39,7 @@ The total is 34,725,822 bytes. An online host may allow `download_policy = "on_d
 Run these tests separately from the network-independent suite. PowerShell example for an empty cache and the public Hub follows.
 
 ```powershell
-$env:RUNVIL_TEST_RUNTIME = ./scripts/install-runtime.ps1 -Destination ./target/native
+$env:RUNVIL_TEST_RUNTIME = ./scripts/install-runtime.ps1 -Destination ./target/native/runvil-runtime
 $env:RUNVIL_TEST_CACHE = Join-Path $PWD "target/model-cache"
 $env:RUNVIL_TEST_ONLINE = "1"
 cargo test --release --locked -p plugin-rag embedding::tests::native_smoke -- --ignored --nocapture

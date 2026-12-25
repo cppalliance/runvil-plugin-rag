@@ -90,12 +90,13 @@ pub(crate) enum Write {
     Clear,
 }
 
-type Response = Result<String, String>;
+use crate::rank::{Delivery, History};
+type Response = Result<Delivery, String>;
 pub(crate) type Answer = oneshot::Receiver<Response>;
 
 enum Command {
     Change(Write),
-    Search(Query, oneshot::Sender<Response>, Arc<()>),
+    Search(Query, Option<History>, oneshot::Sender<Response>, Arc<()>),
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -194,7 +195,7 @@ impl Worker {
         Ok(())
     }
 
-    pub fn search(&self, query: Query) -> Result<Answer, String> {
+    pub fn search(&self, query: Query, history: Option<History>) -> Result<Answer, String> {
         self.healthy()?;
         // Admission is serialized. Exactly one ticket belongs to the sender
         // and one to each queued or active query, including canceled waits.
@@ -205,7 +206,7 @@ impl Worker {
         }
         let (send, receive) = oneshot::channel();
         self.send
-            .try_send(Command::Search(query, send, self.tickets.clone()))
+            .try_send(Command::Search(query, history, send, self.tickets.clone()))
             .map_err(|_| "index worker cannot accept a query")?;
         self.signal.set(Mode::Live);
         Ok(receive)
@@ -235,7 +236,7 @@ fn run(
             break;
         }
         if let Some(error) = signal.failure.get() {
-            if let Command::Search(_, reply, _) = command {
+            if let Command::Search(_, _, reply, _) = command {
                 let _ = reply.send(Err(error.clone()));
             }
             continue;
@@ -250,7 +251,7 @@ fn run(
             {
                 if let Err(error) = signal.prepare(encoder) {
                     let _ = signal.failure.set(error.clone());
-                    if let Command::Search(_, reply, _) = command {
+                    if let Command::Search(_, _, reply, _) = command {
                         let _ = reply.send(Err(error));
                     }
                     return;
@@ -262,15 +263,15 @@ fn run(
             }
             match command {
                 Command::Change(Write::Add(id, doc)) => {
-                    if let Err(error) = corpus.add(id, doc, config, model, || signal.stopped()) {
+                    if let Err(error) = corpus.add(id, doc, model, || signal.stopped()) {
                         let _ = signal.failure.set(error);
                     }
                 }
                 Command::Change(Write::Remove(id)) => corpus.remove(&id),
                 Command::Change(Write::Clear) => corpus.clear(),
-                Command::Search(query, reply, _ticket) => {
+                Command::Search(query, history, reply, _ticket) => {
                     if !reply.is_canceled() {
-                        let _ = reply.send(corpus.search(query, config.method, model));
+                        let _ = reply.send(corpus.search(query, config.method, model, history));
                     }
                 }
             }

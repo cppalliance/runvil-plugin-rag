@@ -50,7 +50,7 @@ fn help_and_schemas_load_without_a_runtime_or_model() {
     assert_eq!(pack.tools().len(), 5);
     for tool in pack.tools() {
         assert!(tool.structured_output);
-        assert_eq!(tool.observe_replay, tool.name != "query");
+        assert!(tool.observe_replay);
         assert!(!tool.changes_files);
         assert!(loaded.tool_help(PACK, &tool.name).unwrap().starts_with('#'));
     }
@@ -73,10 +73,10 @@ fn sdk_orders_replacements_filters_sources_and_preserves_exact_unicode_coordinat
     );
     let query = json!({"index":"a","query":"CAFÉ","id":"doc","url":"u"});
     let hits = live(&pack, "query", query.clone());
-    assert_eq!(hits[0]["text"], "café!");
+    assert_eq!(hits[0]["text"], "🧭 éé café!");
     assert_eq!(hits[0]["title"], "source");
-    assert_eq!(hits[0]["chunk"], 2);
-    assert_eq!(hits[0]["start_char"], 6);
+    assert_eq!(hits[0]["chunk"], 1);
+    assert_eq!(hits[0]["start_char"], 1);
     assert_eq!(hits[0]["end_char"], 10);
     assert!(
         !pack
@@ -129,7 +129,7 @@ fn rejected_inputs_do_not_publish_or_consume_sequences() {
         ("create", json!({"index":"y","chunk_chars":10,"overlap":10})),
         ("add", json!({"index":"x","id":"@1","text":"a"})),
         ("add", json!({"index":"x","text":" "})),
-        ("add", json!({"index":"x","text":"a".repeat(32769)})),
+        ("add", json!({"index":"x","text":"A. ".repeat(32769)})),
         ("add", json!({"index":"x","text":"a","id":"x".repeat(257)})),
         ("add", json!({"index":"x","text":"a","unknown":true})),
         ("query", json!({"index":"x","query":"a","top_k":0})),
@@ -271,14 +271,14 @@ impl Embedding for Probe {
 
 fn submit(pack: &Registry, tool: &str, args: Value) -> Reply {
     let (name, action) = api::parse(tool, &args.to_string()).unwrap();
-    pack.submit(name, action, None).unwrap()
+    pack.submit(name, action, None, None).unwrap()
 }
 
 fn search(pack: &Registry, index: &str, question: &str) -> Result<Value, String> {
     let Reply::Search(rx) = submit(pack, "query", json!({"index":index,"query":question})) else {
         panic!()
     };
-    let output = block_on(rx).unwrap()?;
+    let output = block_on(rx).unwrap()?.deliver();
     Ok(serde_json::from_str(&output).unwrap())
 }
 
@@ -323,7 +323,7 @@ fn worker_panic_wakes_waiters_and_blocks_further_access() {
     submit(&pack, "add", json!({"index":"a","text":"word"}));
     let next = || {
         let (index, action) = api::parse("query", r#"{"index":"a","query":"word"}"#).unwrap();
-        match pack.submit(index, action, None) {
+        match pack.submit(index, action, None, None) {
             Ok(Reply::Search(rx)) => block_on(rx).unwrap().unwrap_err(),
             Err(e) => e,
             _ => panic!(),
@@ -365,4 +365,113 @@ fn native_smoke_sdk_retrieves_a_paraphrase_and_restores_an_index() {
         let hits = live(pack, "query", args.clone());
         assert_eq!(hits[0]["id"], "b");
     }
+}
+
+#[test]
+fn sentence_windows_expand_and_keep_complete_overlap_and_offsets() {
+    use crate::boundaries::{midpoint, windows};
+    let config = api::Config {
+        method: api::Method::Lexical,
+        chunk_chars: 9,
+        overlap: 6,
+    };
+    let text = "Café 3.5. Next. Last sentence.";
+    let slices: Vec<_> = windows(text, config)
+        .unwrap()
+        .into_iter()
+        .map(|range| {
+            text.chars()
+                .skip(range.start)
+                .take(range.len())
+                .collect::<String>()
+        })
+        .collect();
+    assert_eq!(slices, ["Café 3.5. ", "Next. Last sentence."]);
+    let text = "First. Next. Last sentence.";
+    assert_eq!(windows(text, config).unwrap(), [0..13, 7..27]);
+    let text = "First. A long second sentence.";
+    assert_eq!(midpoint(text).unwrap(), 7);
+    assert_eq!(midpoint("very lengthy words").unwrap(), 12);
+    let long = "café ".repeat(2100);
+    let spans = windows(&long, config).unwrap();
+    assert!(spans.iter().all(|r| r.len() <= 4096 && r.end % 5 == 0));
+    assert_eq!(spans.last().unwrap().end, long.chars().count());
+    let word = "é".repeat(4099);
+    assert_eq!(windows(&word, config).unwrap(), [0..4096, 4096..4099]);
+}
+
+#[test]
+fn model_history_is_per_entry_survives_replay_and_distinguishes_replacements() {
+    let loaded = testing::load::<Rag>().unwrap();
+    let pack = loaded.new_pack(PACK).unwrap();
+    let create = json!({"index":"src","method":"lexical","chunk_chars":5,"overlap":0});
+    let add = json!({"index":"src","id":"doc","text":"Green apple. Green pear."});
+    let created = live(&pack, "create", create.clone());
+    let added = live(&pack, "add", add.clone());
+    let query = r#"{"index":"src","query":"green","top_k":1}"#;
+    let search = |pack: &PackRun<'_>, entry: &str, question: &str| -> Value {
+        let reply = pack
+            .start("query", question)
+            .with_entry(entry)
+            .run()
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(reply.text()).unwrap()
+    };
+    let first = search(&pack, "0.0", query);
+    assert_eq!(first[0]["chunk"], 1);
+    assert_eq!(search(&pack, "0.1", query), first);
+    let second = search(&pack, "0.0", query);
+    assert_eq!(second[0]["chunk"], 2);
+    assert_eq!(
+        search(&pack, "0.0", r#"{"index":"src","query":"apple"}"#),
+        json!([])
+    );
+    assert_eq!(
+        live(&pack, "query", json!({"index":"src","query":"green"}))
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let fork = loaded.new_pack(PACK).unwrap();
+    for (tool, args, receipt) in [("create", create, created), ("add", add.clone(), added)] {
+        fork.observe_replay(record(tool, &args.to_string(), &receipt.to_string()))
+            .unwrap();
+    }
+    fork.observe_replay(ReplayCall {
+        caller: Caller::Model,
+        ..record("query", query, &first.to_string())
+    })
+    .unwrap();
+    assert_eq!(search(&fork, "0.0", query), second);
+    live(&pack, "add", add);
+    assert_eq!(search(&pack, "0.0", query)[0]["seq"], 2);
+}
+
+#[test]
+fn outstanding_calls_reserve_different_hits_and_cancellation_releases_them() {
+    let pack = Registry::new(Arc::new(Probe::default()), Arc::new(Cleanup::default()));
+    submit(&pack, "create", json!({"index":"src","method":"lexical"}));
+    for id in ["a", "b"] {
+        submit(&pack, "add", json!({"index":"src","id":id,"text":"green"}));
+    }
+    let request = || {
+        let (index, action) =
+            api::parse("query", r#"{"index":"src","query":"green","top_k":1}"#).unwrap();
+        let Reply::Search(rx) = pack.submit(index, action, None, Some("0.0")).unwrap() else {
+            panic!()
+        };
+        rx
+    };
+    let a = request();
+    let b = request();
+    let read = |rx| -> Value {
+        let result: crate::rank::Delivery = block_on::<crate::worker::Answer>(rx).unwrap().unwrap();
+        serde_json::from_str(&result.deliver()).unwrap()
+    };
+    assert_eq!(read(b)[0]["id"], "b");
+    drop(a);
+    assert_eq!(read(request())[0]["id"], "a");
+    assert_eq!(read(request()), json!([]));
 }

@@ -1,14 +1,64 @@
 //! Candidate filtering, Unicode source coordinates, BM25 and exact cosine search.
 
-use std::collections::BTreeMap;
+use parking_lot::Mutex;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::sync::Arc;
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::api::{Config, Document, Method, Query};
+use crate::api::{Document, Method, Query};
 use crate::worker::Embedding;
 
 pub(crate) const MAX_CHUNKS: usize = 32_768;
+
+// A write sequence identifies a document version even after replacement.
+// Each index owns one history per model section entry. Parallel completions
+// and replay can arrive in a different order from worker admission.
+#[derive(Clone, Default, Debug)]
+pub(crate) struct History(Arc<Mutex<BTreeSet<(usize, usize)>>>);
+
+impl History {
+    pub fn restore(&self, saved: &Value) -> Result<(), String> {
+        #[derive(serde::Deserialize)]
+        struct Hit {
+            seq: usize,
+            chunk: usize,
+        }
+        let hits = Vec::<Hit>::deserialize(saved).map_err(|_| "invalid recorded query hits")?;
+        self.0
+            .lock()
+            .extend(hits.into_iter().map(|hit| (hit.seq, hit.chunk)));
+        Ok(())
+    }
+}
+
+// Reserve hits while a reply is in flight. A cancelled call releases them.
+#[derive(Debug)]
+pub(crate) struct Delivery {
+    text: String,
+    history: Option<History>,
+    keys: Vec<(usize, usize)>,
+}
+
+impl Delivery {
+    pub fn deliver(mut self) -> String {
+        self.history = None;
+        std::mem::take(&mut self.text)
+    }
+}
+
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        if let Some(history) = &self.history {
+            let mut seen = history.0.lock();
+            for key in &self.keys {
+                seen.remove(key);
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Corpus {
@@ -40,7 +90,6 @@ impl Corpus {
         &mut self,
         id: String,
         doc: Document,
-        config: Config,
         model: Option<&dyn Embedding>,
         stopped: impl Fn() -> bool,
     ) -> Result<(), String> {
@@ -52,12 +101,11 @@ impl Corpus {
             .map(|(at, _)| at)
             .chain([text.len()])
             .collect();
-        let len = offsets.len() - 1;
-        for start in (0..len).step_by(config.chunk_chars - config.overlap) {
+        for range in &doc.windows {
+            let (start, end) = (range.start, range.end);
             if stopped() {
                 return Ok(());
             }
-            let end = len.min(start + config.chunk_chars);
             let base = offsets[start];
             let window = &text[base..offsets[end]];
             let parts = match model {
@@ -92,9 +140,6 @@ impl Corpus {
             if cursor != window.len() {
                 return Err("tokenizer left an incomplete source window".into());
             }
-            if end == len {
-                break;
-            }
         }
         // INT8 batches must never include another document or a query.
         if let Some(model) = model {
@@ -128,7 +173,8 @@ impl Corpus {
         query: Query,
         method: Method,
         model: Option<&dyn Embedding>,
-    ) -> Result<String, String> {
+        history: Option<History>,
+    ) -> Result<Delivery, String> {
         let mut hits = Vec::new();
         for (id, doc) in &self.docs {
             if query.id.as_ref().is_some_and(|wanted| wanted != id)
@@ -149,7 +195,11 @@ impl Corpus {
             }
         }
         if hits.is_empty() {
-            return Ok("[]".into());
+            return Ok(Delivery {
+                text: "[]".into(),
+                history: None,
+                keys: Vec::new(),
+            });
         }
         let lexical = if method == Method::Semantic {
             Vec::new()
@@ -191,12 +241,35 @@ impl Corpus {
                 scores
             }
         };
-        let rows: Vec<_> = ranked
-            .into_iter()
-            .take(query.top_k)
-            .map(|(i, score)| hits[i].result(score))
-            .collect();
-        serde_json::to_string(&rows).map_err(|_| "could not encode query results".into())
+        let mut seen = history.as_ref().map(|h| h.0.lock());
+        let mut keys = Vec::new();
+        let mut rows = Vec::new();
+        for (i, score) in ranked {
+            let hit = &hits[i];
+            let key = (hit.doc.seq, hit.number);
+            if seen.as_ref().is_some_and(|set| set.contains(&key)) {
+                continue;
+            }
+            let mut row = hit.result(score);
+            if seen.is_some() {
+                row["seq"] = json!(hit.doc.seq);
+                keys.push(key);
+            }
+            rows.push(row);
+            if rows.len() == query.top_k {
+                break;
+            }
+        }
+        let text = serde_json::to_string(&rows).map_err(|_| "could not encode query results")?;
+        if let Some(set) = &mut seen {
+            set.extend(keys.iter().copied());
+        }
+        drop(seen);
+        Ok(Delivery {
+            text,
+            history,
+            keys,
+        })
     }
 }
 

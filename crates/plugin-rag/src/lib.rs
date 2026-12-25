@@ -17,6 +17,7 @@ use runvil_plugin_sdk::{
 use serde_json::{Value, json};
 
 mod api;
+mod boundaries;
 mod embedding;
 mod rank;
 mod registry;
@@ -146,11 +147,23 @@ impl Pack for Registry {
         let ReplayOutcome::Success { text, .. } = call.outcome else {
             return Ok(());
         };
+        if call.tool == "query" && call.caller == Caller::Script {
+            return Ok(());
+        }
         let saved: Value =
             serde_json::from_str(text).map_err(|_| Refusal::new("invalid RAG receipt"))?;
         let (index, action) = api::parse(call.tool, call.arguments).map_err(Refusal::new)?;
-        self.submit(index, action, Some(&saved))
-            .map_err(Refusal::new)?;
+        self.submit(
+            index,
+            action,
+            Some(&saved),
+            Some(if call.entry.is_empty() {
+                call.section
+            } else {
+                call.entry
+            }),
+        )
+        .map_err(Refusal::new)?;
         Ok(())
     }
 
@@ -159,12 +172,17 @@ impl Pack for Registry {
             let (index, action) = api::parse(call.tool(), call.arguments())
                 .map_err(|err| ToolError::new(ToolErrorKind::InvalidArguments, err))?;
             let backend = |message: String| ToolError::new(ToolErrorKind::Backend, message);
-            let text = match self.submit(index, action, None).map_err(backend)? {
+            // Only direct model results enter the conversation. A private
+            // Lua lookup can be discarded, clipped or used for validation.
+            let entry =
+                (call.caller() == Caller::Model).then(|| call.entry().unwrap_or(call.section()));
+            let text = match self.submit(index, action, None, entry).map_err(backend)? {
                 Reply::Receipt(text) => text,
                 Reply::Search(answer) => answer
                     .await
                     .map_err(|_| backend("index worker stopped".into()))?
-                    .map_err(backend)?,
+                    .map_err(backend)?
+                    .deliver(),
             };
             Ok(if call.caller() == Caller::Script {
                 ToolOutput::trusted(text)

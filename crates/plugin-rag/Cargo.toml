@@ -23,6 +23,7 @@ ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "
 parking_lot = "0.12"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "system-proxy"] }
 sha2 = "0.11"
+unicode-segmentation = "1"
 tempfile = "3"
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
 tokio = { version = "1", features = ["rt", "time", "macros"] }

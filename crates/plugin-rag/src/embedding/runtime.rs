@@ -85,12 +85,7 @@ impl Cpu {
             if self.tokenize(section)?.len() <= WINDOW {
                 spans.push(span);
             } else {
-                let mid = section
-                    .char_indices()
-                    .nth(section.chars().count() / 2)
-                    .filter(|(offset, _)| *offset > 0)
-                    .ok_or("unable to fit a character in the embedding window")?
-                    .0;
+                let mid = crate::boundaries::midpoint(section)?;
                 pending.push(span.start + mid..span.end);
                 pending.push(span.start..span.start + mid);
             }

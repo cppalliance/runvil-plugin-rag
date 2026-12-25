@@ -8,7 +8,7 @@ use runvil_plugin_sdk::sys::RV_MAX_RESULT;
 use serde_json::{Value, json};
 
 use crate::api::{Action, Config, Mutation};
-use crate::rank::MAX_CHUNKS;
+use crate::rank::{History, MAX_CHUNKS};
 use crate::worker::{Answer, Cleanup, Embedding, MAX_WRITES, Worker, Write};
 
 const MAX_INDEXES: usize = 16;
@@ -32,6 +32,7 @@ struct Index {
     worker: Worker,
     seq: usize,
     pending: BTreeMap<usize, Write>,
+    history: BTreeMap<String, History>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -45,7 +46,7 @@ struct Budget {
 impl Budget {
     // Charge cumulative work, even for a later removal or replacement.
     // A journaled prefix must fit whether or not the worker has caught up.
-    fn charge(mut self, config: Config, write: &Write) -> Result<Self, String> {
+    fn charge(mut self, write: &Write) -> Result<Self, String> {
         self.commands += 1;
         if self.commands > MAX_WRITES {
             return Err(format!("run exceeds {MAX_WRITES} index mutations"));
@@ -56,17 +57,13 @@ impl Budget {
                     + doc.text.len()
                     + doc.title.as_ref().map_or(0, String::len)
                     + doc.url.as_ref().map_or(0, String::len);
-                let len = doc.text.chars().count();
-                let extra = len
-                    .saturating_sub(config.chunk_chars)
-                    .div_ceil(config.chunk_chars - config.overlap);
-                self.chunks += 1 + extra;
+                self.chunks += doc.windows.len();
                 if self.chunks > MAX_CHUNKS {
                     return Err(format!(
                         "run exceeds {MAX_CHUNKS} source windows, increase chunk_chars or decrease overlap"
                     ));
                 }
-                self.window_chars += len + extra * config.overlap;
+                self.window_chars += doc.windows.iter().map(|range| range.len()).sum::<usize>();
                 if self.window_chars > MAX_WINDOW_CHARS {
                     return Err(format!(
                         "run exceeds {MAX_WINDOW_CHARS} window characters, decrease overlap"
@@ -102,9 +99,22 @@ impl Registry {
     pub fn submit(
         &self,
         name: String,
-        action: Action,
+        mut action: Action,
         saved: Option<&Value>,
+        entry: Option<&str>,
     ) -> Result<Reply, String> {
+        // Configurations are immutable. Plan outside the admission lock so
+        // unrelated indexes can proceed and charge the exact expanded spans.
+        if let Action::Change(Mutation::Add(_, doc)) = &mut action {
+            let config = self
+                .state
+                .lock()
+                .indexes
+                .get(&name)
+                .ok_or_else(|| format!("create index {name} before using it"))?
+                .config;
+            doc.windows = crate::boundaries::windows(&doc.text, config)?;
+        }
         let mut state = self.state.lock();
         let State { indexes, budget } = &mut *state;
         if let Action::Create(config) = action {
@@ -128,6 +138,7 @@ impl Registry {
                         worker,
                         seq: 0,
                         pending: BTreeMap::new(),
+                        history: BTreeMap::new(),
                     },
                 );
             }
@@ -141,10 +152,18 @@ impl Registry {
         }
         match action {
             Action::Change(change) => index.change(change, saved, budget).map(Reply::Receipt),
-            Action::Query(query) if saved.is_none() => {
-                index.worker.search(query).map(Reply::Search)
+            Action::Query(query) => {
+                let history =
+                    entry.map(|entry| index.history.entry(entry.to_owned()).or_default().clone());
+                if let Some(saved) = saved {
+                    if let Some(history) = history {
+                        history.restore(saved)?;
+                    }
+                    return Ok(Reply::Receipt(String::new()));
+                }
+                index.worker.search(query, history).map(Reply::Search)
             }
-            _ => Err("only index mutations can be observed on replay".into()),
+            Action::Create(_) => unreachable!(),
         }
     }
 }
@@ -179,7 +198,8 @@ impl Index {
         };
         let mut output = json!({"queued":true,"seq":seq});
         let write = match mutation {
-            Mutation::Add(id, doc) => {
+            Mutation::Add(id, mut doc) => {
+                doc.seq = seq;
                 let id = id.unwrap_or_else(|| format!("@{seq}"));
                 output["id"] = json!(id);
                 Write::Add(id, doc)
@@ -189,7 +209,7 @@ impl Index {
         };
         // No fallible serialization or future suspension after publication.
         let answer = receipt(output, saved)?;
-        let charged = budget.charge(self.config, &write)?;
+        let charged = budget.charge(&write)?;
         if seq == self.seq + 1 {
             self.worker.change(write, saved.is_none())?;
             self.seq = seq;

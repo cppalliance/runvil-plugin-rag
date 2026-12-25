@@ -1083,6 +1083,7 @@ dependencies = [
  "tempfile",
  "tokenizers",
  "tokio",
+ "unicode-segmentation",
 ]
 
 [[package]]

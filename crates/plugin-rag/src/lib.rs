@@ -2,11 +2,12 @@
 //!
 //! ## Invariants
 //!
-//! - A Host owns its encoder. A Pack owns its indexes. Only the Plugin
-//!   cleanup queue spans Hosts and it joins every worker before unload.
+//! - The Plugin owns the startup download and joins all workers before
+//!   unload. A Host owns its encoder. A Pack owns its indexes.
 //! - Each write publishes one complete command on a successful final poll.
 //!   Replay reconstructs writes from receipts without rerunning queries.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use runvil_plugin_sdk::{
@@ -21,7 +22,7 @@ mod rank;
 mod registry;
 mod worker;
 
-use embedding::Encoder;
+use embedding::{Encoder, Prefetch};
 use registry::{Registry, Reply};
 use worker::Cleanup;
 
@@ -29,6 +30,7 @@ const PACK: &str = "runvil/rag";
 
 /// The linked or library Plugin. The startup credential document is private.
 pub struct Rag {
+    prefetch: Option<Prefetch>,
     credentials: Value,
     cleanup: Arc<Cleanup>,
 }
@@ -52,7 +54,22 @@ impl Plugin for Rag {
             Some(hub) => json!({"rag":hub.take()}),
             None => json!({}),
         };
+        // Only the application can authorize startup I/O. Hosts can still
+        // attach with different cache directories or cache-only policies.
+        let prefetch = raw
+            .get("ragPrefetch")
+            .map(|dir| {
+                let path = dir
+                    .as_str()
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+                    .ok_or("ragPrefetch must be an absolute cache directory")?;
+                Prefetch::start(path, &credentials)
+            })
+            .transpose()
+            .map_err(Refusal::new)?;
         Ok(Self {
+            prefetch,
             credentials,
             cleanup: Arc::default(),
         })
@@ -61,7 +78,8 @@ impl Plugin for Rag {
     fn attach_with(&self, settings: &str) -> Result<Option<Box<dyn PluginHost>>, Refusal> {
         let settings =
             serde_json::from_str(settings).map_err(|_| Refusal::new("invalid RAG settings"))?;
-        let encoder = Encoder::new(&settings, &self.credentials).map_err(Refusal::new)?;
+        let encoder = Encoder::attach(&settings, &self.credentials, self.prefetch.as_ref())
+            .map_err(Refusal::new)?;
         Ok(Some(Box::new(Attachment {
             encoder: Arc::new(encoder),
             cleanup: self.cleanup.clone(),

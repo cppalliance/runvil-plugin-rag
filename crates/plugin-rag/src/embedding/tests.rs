@@ -5,6 +5,105 @@ use serde_json::json;
 use super::*;
 
 #[test]
+fn plugin_load_starts_once_and_unload_interrupts_a_stalled_transfer() {
+    use runvil_plugin_sdk::testing;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let spec = &model::BGE;
+    let stage = tmp
+        .path()
+        .join(spec.name)
+        .join(format!(".{}.partial", spec.revision));
+    let checkpoint = stage.join(spec.tokenizer.path);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let config = json!({
+        "ragPrefetch": tmp.path(),
+        "rag": {"base_url": format!("http://{}", listener.local_addr().unwrap())}
+    });
+    let load = || testing::load_with::<crate::Rag>(&config.to_string()).unwrap();
+    let accept = || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok((stream, _)) = listener.accept() {
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let headers: Vec<_> = BufReader::new(&stream)
+                    .lines()
+                    .map_while(Result::ok)
+                    .take_while(|line| !line.is_empty())
+                    .collect();
+                return (stream, headers.join("\n").to_lowercase());
+            }
+            assert!(Instant::now() < deadline, "no startup request");
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let plugin = load();
+    let (mut stream, headers) = accept();
+    assert!(headers.contains("tokenizer.json"));
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\nabc",
+        spec.tokenizer.bytes
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while std::fs::metadata(&checkpoint).map(|m| m.len()).ok() != Some(3) {
+        assert!(Instant::now() < deadline, "no checkpoint");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let settings = json!({"embeddings_dir":tmp.path(), "download_policy":"on_demand"}).to_string();
+    let a = plugin.attach_with(&settings).unwrap();
+    let b = plugin.attach_with(&settings).unwrap();
+    drop((a, b));
+    drop(plugin);
+    assert_eq!(std::fs::read(&checkpoint).unwrap(), b"abc");
+    assert!(assets::read(tmp.path(), spec).is_err());
+    let reloaded = load();
+    let (_stream, headers) = accept();
+    assert!(headers.contains("range: bytes=3-"));
+    drop(reloaded);
+}
+
+#[test]
+fn only_live_workers_using_the_startup_directory_wait_for_acquisition() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let startup = Prefetch {
+        directory: tmp.path().to_owned(),
+        done: Completion::default(),
+        worker: None,
+    };
+    let attach = |dir: PathBuf| {
+        Encoder::attach(&json!({"embeddings_dir":dir}), &json!({}), Some(&startup)).unwrap()
+    };
+    assert!(attach(tmp.path().join("other")).prepare(true).is_err());
+    assert!(attach(tmp.path().into()).prepare(false).is_err());
+    let (tx, rx) = mpsc::channel();
+    let workers: Vec<_> = (0..2)
+        .map(|_| {
+            let encoder = attach(tmp.path().into());
+            let tx = tx.clone();
+            thread::spawn(move || tx.send(encoder.prepare(true)).unwrap())
+        })
+        .collect();
+    assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+    startup.done.set(Err("startup failed".into())).unwrap();
+    for worker in workers {
+        worker.join().unwrap();
+        assert_eq!(rx.recv().unwrap().unwrap_err(), "startup failed");
+    }
+}
+
+#[test]
 fn lazy_init_allows_lexical_operations_and_replay_never_provisions() {
     let empty = json!({});
     let encoder = Encoder::new(&empty, &empty).unwrap();

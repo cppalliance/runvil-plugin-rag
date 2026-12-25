@@ -43,6 +43,8 @@ The journal retains the full add text and query replies even after clear or shut
 
 ## CPU model
 
-The Host selects the runtime and absolute embeddings directory. Agent defaults to `~/.runvil/embeddings`. Set `RUNVIL_EMBEDDINGS_DIR` to override it. `RUNVIL_ONNX_RUNTIME` selects an absolute path to a trusted CPU library instead of the one beside Agent. Only model assets are cached. An online Host can permit a first-use download of about 35 MB for BGE-small-en-v1.5 and its tokenizer. An offline Host needs the verified files installed in advance. Pure replay never initiates a download. A live semantic query requires working local assets. No documents or queries are sent to the Hub.
+The Host selects the runtime and absolute embeddings directory. Agent defaults to `~/.runvil/embeddings`. Set `RUNVIL_EMBEDDINGS_DIR` to override it. `RUNVIL_ONNX_RUNTIME` selects an absolute path to a trusted CPU library instead of the one beside Agent. Only model assets are cached.
+
+At online startup Agent asks the Plugin to verify BGE-small-en-v1.5 and its tokenizer in the background and download missing assets (about 35 MB). An interrupted transfer resumes where supported. Both files must pass size and SHA-256 checks. Semantic and hybrid work waits for the files. Lexical search can proceed immediately. Offline startup requires preinstalled files for semantic work. Pure replay never initiates a download. No documents or queries are sent to the Hub.
 
 Agent accepts an optional read token via `runvil auth --focus hf` or `HF_TOKEN`. For a mirror, set the Hub URL when saving a token or set both `HF_ENDPOINT` and `HF_TOKEN`. A saved token is bound to its original Hub root.

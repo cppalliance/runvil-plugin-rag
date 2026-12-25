@@ -32,7 +32,11 @@ bge-small-en-v1.5-int8/ea104dacec62c0de699686887e3f920caeb4f3e3/
     tokenizer.json
 ```
 
-The total is 34,725,822 bytes. An online host may allow `download_policy = "on_demand"` for live semantic work. The default `cache_only` needs both files preinstalled. Replay cannot authorize a new download. The plugin verifies lengths and SHA-256 before publication and again on first use of an existing installation. A read-only preinstalled cache needs no lock file. A trusted host may pass `{"rag":{"base_url":"https://mirror.example/hub","token":"..."}}` in startup credentials. The optional token is never forwarded outside the approved root. Omit `rag` for anonymous access to the public Hub.
+The total is 34,725,822 bytes. For automatic installation, the trusted application passes `{"ragPrefetch":"/absolute/cache/path"}` in the startup document to `Plugin::load_with`. Agent does this for a fresh online run or daemon. The loaded Plugin starts one worker, shared by all Hosts using that directory. Loading, attaching and lexical work can proceed immediately. A live semantic or hybrid worker waits for acquisition. The CPU session is still lazy.
+
+The Plugin checks each file's pinned length and SHA-256 before publishing the pair. Sessions verify the exact bytes they load. A read-only preinstalled cache needs no lock file. An interrupted install keeps its progress under `.<revision>.partial` beside the final directory. Unload cancels and joins the worker. The next acquisition rechecks complete files and requests the remaining bytes of partial files with HTTP Range. Unsupported ranges or a failed digest after resuming trigger a fresh full transfer. Only verified pairs become visible to readers.
+
+Omit `ragPrefetch` for offline startup, help, checks and recorded playback. The separate attachment setting `download_policy = "on_demand"` lets live semantic work install missing files or retry a failed startup. The default `cache_only` never starts a transfer. Replay cannot authorize a download. A trusted host may pass `{"rag":{"base_url":"https://mirror.example/hub","token":"..."}}` in startup credentials. The optional token is never forwarded outside the approved root. Omit `rag` for anonymous access to the public Hub.
 
 ## Native acceptance
 

@@ -1,9 +1,12 @@
-//! Host-bound CPU inference. Called only by index workers after queue admission.
+//! Plugin-owned model acquisition and Host-bound CPU inference.
 
 use std::ops::Range;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
+use std::thread::{self, JoinHandle};
 
+use futures_channel::oneshot;
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::Value;
@@ -17,6 +20,52 @@ mod tests;
 use assets::Hub;
 use runtime::Cpu;
 
+type Completion = Arc<OnceLock<Result<(), String>>>;
+
+/// Owned exclusively by the loaded Plugin. Hosts receive just the completion
+/// signal. No worker can keep its own shutdown handle alive.
+pub(crate) struct Prefetch {
+    directory: PathBuf,
+    done: Completion,
+    worker: Option<(oneshot::Sender<()>, JoinHandle<()>)>,
+}
+
+impl Prefetch {
+    pub(crate) fn start(directory: PathBuf, credentials: &Value) -> Result<Self, String> {
+        let hub = Hub::from_credentials(credentials)?;
+        let done = Completion::default();
+        let report = done.clone();
+        let cache = directory.clone();
+        let (stop, canceled) = oneshot::channel();
+        let worker = thread::Builder::new()
+            .name("rag assets".into())
+            .spawn(move || {
+                // Do not retain a second copy of the weights. Each CPU session
+                // opens and verifies the exact bytes it will use.
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    assets::provision_until(&cache, &model::BGE, &hub, canceled).map(drop)
+                }))
+                .unwrap_or_else(|_| Err("embedding download worker panicked".into()));
+                let _ = report.set(result);
+            })
+            .map_err(|_| "could not start the RAG asset worker")?;
+        Ok(Self {
+            directory,
+            done,
+            worker: Some((stop, worker)),
+        })
+    }
+}
+
+impl Drop for Prefetch {
+    fn drop(&mut self) {
+        if let Some((stop, worker)) = self.worker.take() {
+            let _ = stop.send(());
+            let _ = worker.join();
+        }
+    }
+}
+
 /// Clones from the same Host share one session and one tokenizer.
 #[derive(Clone)]
 pub(crate) struct Encoder(Arc<Inner>);
@@ -24,6 +73,7 @@ pub(crate) struct Encoder(Arc<Inner>);
 struct Inner {
     settings: Settings,
     hub: Hub,
+    prefetch: Option<Completion>,
     init: Mutex<()>,
     ready: OnceLock<Cpu>,
 }
@@ -45,7 +95,16 @@ enum Policy {
 }
 
 impl Encoder {
-    pub(crate) fn new(settings: &Value, credentials: &Value) -> Result<Self, String> {
+    #[cfg(test)]
+    fn new(settings: &Value, credentials: &Value) -> Result<Self, String> {
+        Self::attach(settings, credentials, None)
+    }
+
+    pub(crate) fn attach(
+        settings: &Value,
+        credentials: &Value,
+        prefetch: Option<&Prefetch>,
+    ) -> Result<Self, String> {
         let settings = if settings.is_null() {
             Settings::default()
         } else {
@@ -61,6 +120,9 @@ impl Encoder {
             }
         }
         Ok(Self(Arc::new(Inner {
+            prefetch: prefetch
+                .filter(|job| settings.embeddings_dir.as_ref() == Some(&job.directory))
+                .map(|job| job.done.clone()),
             settings,
             hub: Hub::from_credentials(credentials)?,
             init: Mutex::new(()),
@@ -94,6 +156,14 @@ impl Encoder {
             .embeddings_dir
             .as_deref()
             .ok_or("semantic retrieval requires the Host to configure rag.embeddings_dir")?;
+        // Only a live index worker waits. A failed startup attempt does
+        // not poison the process: subsequent live requests may retry.
+        if live
+            && let Some(done) = &inner.prefetch
+            && done.get().is_none()
+        {
+            done.wait().clone()?;
+        }
         let files = if live && inner.settings.download_policy == Policy::OnDemand {
             assets::provision(cache, &model::BGE, &inner.hub)?
         } else {

@@ -30,6 +30,10 @@ struct Server {
 
 impl Server {
     fn start(response: impl Fn(&str) -> String + Send + 'static) -> Self {
+        Self::ranged(move |path, _| response(path))
+    }
+
+    fn ranged(response: impl Fn(&str, Option<&str>) -> String + Send + 'static) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -43,16 +47,21 @@ impl Server {
                 let mut lines = BufReader::new(&stream).lines();
                 let Some(Ok(first)) = lines.next() else { break };
                 let path = first.split_whitespace().nth(1).unwrap().to_owned();
-                let token = lines
+                let mut range = None;
+                let mut token = None;
+                for line in lines
                     .map_while(Result::ok)
                     .take_while(|line| !line.is_empty())
-                    .find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("authorization")
-                            .then(|| value.trim().to_owned())
-                    });
+                {
+                    let (name, value) = line.split_once(':').unwrap();
+                    if name.eq_ignore_ascii_case("authorization") {
+                        token = Some(value.trim().to_owned());
+                    } else if name.eq_ignore_ascii_case("range") {
+                        range = Some(value.trim().to_owned());
+                    }
+                }
                 captured.lock().unwrap().push((path.clone(), token));
-                let _ = stream.write_all(response(&path).as_bytes());
+                let _ = stream.write_all(response(&path, range.as_deref()).as_bytes());
             }
         });
         Self {
@@ -67,6 +76,60 @@ impl Server {
             base_url: format!("http://{}/mirror/", self.addr),
             token: Some("fixture-only".into()),
         }
+    }
+}
+
+#[test]
+fn resumes_interrupted_graph_and_reuses_only_verified_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let interrupted = Server::start(|path| {
+        if path.ends_with("tokenizer.json") {
+            ok(path)
+        } else {
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhe".into()
+        }
+    });
+    assert!(provision(tmp.path(), &SPEC, &interrupted.hub()).is_err());
+    assert!(read(tmp.path(), &SPEC).is_err());
+    let mirror = Server::ranged(|path, range| {
+        assert!(path.ends_with("model_quantized.onnx"));
+        assert_eq!(range, Some("bytes=2-"));
+        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-4/5\r\nContent-Length: 3\r\nConnection: close\r\n\r\nllo".into()
+    });
+    let files = provision(tmp.path(), &SPEC, &mirror.hub()).unwrap();
+    assert_eq!(files.graph, b"hello");
+    assert_eq!(mirror.requests.lock().unwrap().len(), 1);
+    assert!(!tmp.path().join("test/.abcdef.partial").exists());
+}
+
+#[test]
+fn ignored_invalid_and_corrupt_ranges_recover_with_a_verified_whole_file() {
+    for reply in [
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+        "HTTP/1.1 416 Range Not Satisfiable\r\n\r\n",
+        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-2/5\r\n\r\nllo",
+        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-4/5\r\n\r\nllo",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let stage = tmp.path().join("test/.abcdef.partial");
+        fs::create_dir_all(stage.join("onnx")).unwrap();
+        fs::write(stage.join(SPEC.tokenizer.path), b"bad").unwrap();
+        fs::write(stage.join(SPEC.graph.path), b"XX").unwrap();
+        let mirror = Server::ranged(move |path, range| {
+            if let Some(range) = range {
+                assert_eq!(range, "bytes=2-");
+                reply.into()
+            } else {
+                ok(path)
+            }
+        });
+        let files = provision(tmp.path(), &SPEC, &mirror.hub()).unwrap();
+        assert_eq!(files.tokenizer, b"abc");
+        assert_eq!(files.graph, b"hello");
+        assert_eq!(
+            mirror.requests.lock().unwrap().len(),
+            if reply.contains("200 OK") { 2 } else { 3 }
+        );
     }
 }
 

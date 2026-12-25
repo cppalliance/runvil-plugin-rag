@@ -21,10 +21,11 @@ serde_json.workspace = true
 futures-channel = "0.3"
 ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "load-dynamic", "api-24"] }
 parking_lot = "0.12"
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls", "system-proxy"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "system-proxy"] }
 sha2 = "0.11"
 tempfile = "3"
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+tokio = { version = "1", features = ["rt", "time", "macros"] }
 
 [dev-dependencies]
 futures-executor = "0.3"

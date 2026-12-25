@@ -1,0 +1,65 @@
+name: Native CPU inference
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Prepare the pinned CPU runtime and release test binary
+        shell: pwsh
+        run: |
+          $runtime = ./scripts/install-runtime.ps1 -Destination target/native
+          $cache = Join-Path $PWD "target/model-cache"
+          "RUNVIL_TEST_RUNTIME=$runtime" >> $env:GITHUB_ENV
+          "RUNVIL_TEST_CACHE=$cache" >> $env:GITHUB_ENV
+          $artifacts = cargo test --release --locked -p plugin-rag --lib --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $smoke = $artifacts | ConvertFrom-Json | Where-Object { $_.target.name -eq "plugin_rag" -and $_.executable }
+          if (-not $smoke.executable) { throw "Missing native test binary" }
+          "SMOKE=$($smoke.executable)" >> $env:GITHUB_ENV
+      - name: Check macOS library loading and ad hoc signatures
+        if: runner.os == 'macOS'
+        run: |
+          otool -L "$RUNVIL_TEST_RUNTIME"
+          codesign --force -s - "$RUNVIL_TEST_RUNTIME"
+          codesign --verify --strict "$RUNVIL_TEST_RUNTIME"
+      - name: Verify model download and CPU ranking
+        shell: pwsh
+        env:
+          RUNVIL_TEST_ONLINE: '1'
+        run: |
+          # Network failures can be transient. No Hub credentials are used.
+          foreach ($attempt in 1..3) {
+            & $env:SMOKE --ignored --exact embedding::tests::native_smoke --nocapture
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            Start-Sleep -Seconds (10 * $attempt)
+          }
+          throw 'Native smoke test failed'
+      - name: Reuse preinstalled model without download permission
+        shell: pwsh
+        run: |
+          & $env:SMOKE --ignored --exact embedding::tests::native_smoke --nocapture
+      - name: Exercise the Linux package in Debian with no network or writable cache
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm --network=none --read-only \
+            --tmpfs /tmp --mount "type=bind,src=$PWD/target,dst=/target,readonly" \
+            -e RUNVIL_TEST_RUNTIME=/target/native/libonnxruntime.so \
+            -e RUNVIL_TEST_CACHE=/target/model-cache \
+            debian:trixie-slim "/target/release/deps/$(basename "$SMOKE")" \
+            --ignored --exact embedding::tests::native_smoke --nocapture

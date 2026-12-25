@@ -1,0 +1,34 @@
+[package]
+name = "plugin-rag"
+description = "Run-local retrieval for Runvil with journal reconstruction and optional local CPU embeddings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = ["dll"]
+dll = []
+
+[dependencies]
+runvil-plugin-sdk.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+futures-channel = "0.3"
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "load-dynamic", "api-24"] }
+parking_lot = "0.12"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls", "system-proxy"] }
+sha2 = "0.11"
+tempfile = "3"
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+
+[dev-dependencies]
+futures-executor = "0.3"
+runvil-plugin-sdk = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true

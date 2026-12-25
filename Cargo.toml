@@ -1,0 +1,17 @@
+[workspace]
+members = ["crates/plugin-rag"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "BSL-1.0"
+repository = "https://github.com/cppalliance/runvil-plugin-rag"
+
+[workspace.dependencies]
+runvil-plugin-sdk = { git = "https://github.com/cppalliance/runvil-plugin-api", rev = "71ec7c01a1301587c0e1ae07197a781739fe290a", version = "0.14.0" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"

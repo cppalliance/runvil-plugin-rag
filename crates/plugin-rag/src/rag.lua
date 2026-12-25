@@ -59,7 +59,9 @@ local function combine(selected)
                 output[#output + 1] = hit.text
             elseif hit.end_char > last then
                 local next_char = last - hit.start_char + 2
-                output[#output] = output[#output] .. hit.text:sub(utf8.offset(hit.text, next_char))
+                -- Lua 5.5 also returns the final byte of that character.
+                local first = utf8.offset(hit.text, next_char)
+                output[#output] = output[#output] .. hit.text:sub(first)
             end
             last = math.max(last, hit.end_char)
         end

@@ -58,8 +58,10 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           docker run --rm --network=none --read-only \
-            --tmpfs /tmp --mount "type=bind,src=$PWD/target,dst=/target,readonly" \
-            -e RUNVIL_TEST_RUNTIME=/target/native/libonnxruntime.so \
-            -e RUNVIL_TEST_CACHE=/target/model-cache \
-            debian:trixie-slim "/target/release/deps/$(basename "$SMOKE")" \
+            --tmpfs /tmp --mount "type=bind,src=$SMOKE,dst=/smoke,readonly" \
+            --mount "type=bind,src=$RUNVIL_TEST_RUNTIME,dst=/libonnxruntime.so,readonly" \
+            --mount "type=bind,src=$RUNVIL_TEST_CACHE,dst=/cache,readonly" \
+            -e RUNVIL_TEST_RUNTIME=/libonnxruntime.so \
+            -e RUNVIL_TEST_CACHE=/cache \
+            debian:trixie-slim /smoke \
             --ignored --exact embedding::tests::native_smoke --nocapture

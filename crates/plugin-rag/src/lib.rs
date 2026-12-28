@@ -29,10 +29,9 @@ use worker::Cleanup;
 
 const PACK: &str = "runvil/rag";
 
-/// The linked or library Plugin. The startup credential document is private.
+/// The linked or library Plugin. Startup prefetch state is private.
 pub struct Rag {
     prefetch: Option<Prefetch>,
-    credentials: Value,
     cleanup: Arc<Cleanup>,
 }
 
@@ -44,51 +43,50 @@ impl Plugin for Rag {
         .lua_prelude(include_str!("rag.lua"))
         .help(include_str!("../docs/plugin-rag.md"))];
 
-    fn load() -> Result<Self, Refusal> {
-        Self::load_with("{}")
-    }
-
-    fn load_with(credentials: &str) -> Result<Self, Refusal> {
-        let mut raw: Value = serde_json::from_str(credentials)
-            .map_err(|_| Refusal::new("invalid credentials document"))?;
-        let credentials = match raw.get_mut("rag") {
-            Some(hub) => json!({"rag":hub.take()}),
-            None => json!({}),
+    fn load(resources: &str) -> Result<Self, Refusal> {
+        let raw: Value = serde_json::from_str(resources)
+            .map_err(|_| Refusal::new("invalid startup resources"))?;
+        let rag = raw.get("runvil/rag").unwrap_or(&Value::Null);
+        let hub = match rag.get("hub") {
+            Some(Value::Null) | None => json!({}),
+            Some(value) => json!({"hub": value}),
         };
         // Only the application can authorize startup I/O. Hosts can still
         // attach with different cache directories or cache-only policies.
-        let prefetch = raw
-            .get("ragPrefetch")
+        let prefetch = rag
+            .get("prefetch_dir")
+            .filter(|dir| !dir.is_null())
             .map(|dir| {
                 let path = dir
                     .as_str()
                     .map(PathBuf::from)
                     .filter(|path| path.is_absolute())
-                    .ok_or("ragPrefetch must be an absolute cache directory")?;
-                Prefetch::start(path, &credentials)
+                    .ok_or("prefetch_dir must be an absolute cache directory")?;
+                Prefetch::start(path, &hub)
             })
             .transpose()
             .map_err(Refusal::new)?;
         Ok(Self {
             prefetch,
-            credentials,
             cleanup: Arc::default(),
         })
     }
 
-    fn attach_with(&self, settings: &str) -> Result<Option<Box<dyn PluginHost>>, Refusal> {
-        let settings =
-            serde_json::from_str(settings).map_err(|_| Refusal::new("invalid RAG settings"))?;
-        let encoder = Encoder::attach(&settings, &self.credentials, self.prefetch.as_ref())
-            .map_err(Refusal::new)?;
+    fn attach_host(&self, resources: &str) -> Result<Option<Box<dyn PluginHost>>, Refusal> {
+        let raw: Value =
+            serde_json::from_str(resources).map_err(|_| Refusal::new("invalid RAG resources"))?;
+        let rag = raw.get("runvil/rag").unwrap_or(&Value::Null);
+        // Never inherit startup Hub credentials when a Host attaches with a
+        // narrower or empty environment.
+        let hub = match rag.get("hub") {
+            Some(Value::Null) | None => json!({}),
+            Some(value) => json!({"hub": value}),
+        };
+        let encoder = Encoder::attach(rag, &hub, self.prefetch.as_ref()).map_err(Refusal::new)?;
         Ok(Some(Box::new(Attachment {
             encoder: Arc::new(encoder),
             cleanup: self.cleanup.clone(),
         })))
-    }
-
-    fn attach_host(&self) -> Result<Option<Box<dyn PluginHost>>, Refusal> {
-        self.attach_with("{}")
     }
 
     fn tools(&self, pack: &str) -> Vec<ToolInfo> {
@@ -121,13 +119,13 @@ struct Attachment {
 }
 
 impl PluginHost for Attachment {
-    fn begin_run(&self) -> Result<Box<dyn PluginRun>, Refusal> {
+    fn begin_run(&self, _resources: &str) -> Result<Box<dyn PluginRun>, Refusal> {
         Ok(Box::new(self.clone()))
     }
 }
 
 impl PluginRun for Attachment {
-    fn new_pack(&self, pack: &str) -> Result<Box<dyn Pack>, Refusal> {
+    fn new_pack(&self, pack: &str, _resources: &str) -> Result<Box<dyn Pack>, Refusal> {
         if pack != PACK {
             return Err(Refusal::new("unknown Pack for RAG"));
         }

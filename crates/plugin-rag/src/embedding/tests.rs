@@ -21,8 +21,10 @@ fn plugin_load_starts_once_and_unload_interrupts_a_stalled_transfer() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let config = json!({
-        "ragPrefetch": tmp.path(),
-        "rag": {"base_url": format!("http://{}", listener.local_addr().unwrap())}
+        "runvil/rag": {
+            "prefetch_dir": tmp.path(),
+            "hub": {"base_url": format!("http://{}", listener.local_addr().unwrap())}
+        }
     });
     let load = || testing::load_with::<crate::Rag>(&config.to_string()).unwrap();
     let accept = || {
@@ -58,7 +60,13 @@ fn plugin_load_starts_once_and_unload_interrupts_a_stalled_transfer() {
         assert!(Instant::now() < deadline, "no checkpoint");
         thread::sleep(Duration::from_millis(5));
     }
-    let settings = json!({"embeddings_dir":tmp.path(), "download_policy":"on_demand"}).to_string();
+    let settings = json!({
+        "runvil/rag": {
+            "embeddings_dir": tmp.path(),
+            "download_policy": "on_demand"
+        }
+    })
+    .to_string();
     let a = plugin.attach_with(&settings).unwrap();
     let b = plugin.attach_with(&settings).unwrap();
     drop((a, b));
@@ -69,6 +77,45 @@ fn plugin_load_starts_once_and_unload_interrupts_a_stalled_transfer() {
     let (_stream, headers) = accept();
     assert!(headers.contains("range: bytes=3-"));
     drop(reloaded);
+}
+
+#[test]
+fn narrower_attachment_cannot_inherit_load_hub_credentials() {
+    use runvil_plugin_sdk::testing;
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let startup = json!({
+        "runvil/rag": {
+            "hub": {"base_url": format!("http://{}", listener.local_addr().unwrap()), "token": "load-only-secret"}
+        }
+    });
+    let loaded = testing::load_with::<crate::Rag>(&startup.to_string()).unwrap();
+    let narrow = json!({
+        "runvil/rag": {
+            "embeddings_dir": tmp.path(),
+            "download_policy": "on_demand"
+        }
+    });
+    let host = loaded.attach_with(&narrow.to_string()).unwrap();
+    let pack = host.begin_run().unwrap().new_pack(crate::PACK).unwrap();
+    let _ = pack.call(
+        "create",
+        &json!({"index":"s","method":"semantic"}).to_string(),
+    );
+    let _ = pack.call(
+        "add",
+        &json!({"index":"s","text":"hello world"}).to_string(),
+    );
+    let _ = pack.call("query", &json!({"index":"s","query":"hello"}).to_string());
+    thread::sleep(Duration::from_millis(50));
+    assert!(
+        matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "narrow attachment must not contact the load-time Hub endpoint"
+    );
 }
 
 #[test]

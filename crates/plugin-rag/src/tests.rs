@@ -337,9 +337,11 @@ fn worker_panic_wakes_waiters_and_blocks_further_access() {
 #[ignore = "requires the pinned local BGE cache and ONNX Runtime"]
 fn native_smoke_sdk_retrieves_a_paraphrase_and_restores_an_index() {
     let settings = json!({
-        "runtime_path":std::env::var("RUNVIL_TEST_RUNTIME").unwrap(),
-        "embeddings_dir":std::env::var("RUNVIL_TEST_CACHE").unwrap(),
-        "download_policy":"cache_only"
+        "runvil/rag": {
+            "runtime_path":std::env::var("RUNVIL_TEST_RUNTIME").unwrap(),
+            "embeddings_dir":std::env::var("RUNVIL_TEST_CACHE").unwrap(),
+            "download_policy":"cache_only"
+        }
     });
     let loaded = testing::load::<Rag>().unwrap();
     let host = loaded.attach_with(&settings.to_string()).unwrap();

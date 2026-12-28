@@ -33,7 +33,7 @@ pub(super) struct Hub {
 
 impl Hub {
     pub fn from_credentials(resources: &Value) -> Result<Self, String> {
-        match resources.get("rag") {
+        match resources.get("hub") {
             Some(value) => serde_json::from_value(value.clone())
                 .map_err(|_| "invalid Hub download credentials".to_owned()),
             None => Ok(Self {
